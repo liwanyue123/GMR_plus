@@ -5,6 +5,8 @@ htmlcov/
 
 *.pyc
 datasets/
+out/
+dataset/
 retarget/
 videos/
 assets/body_model/

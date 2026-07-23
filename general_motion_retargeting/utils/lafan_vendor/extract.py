@@ -65,6 +65,10 @@ def read_bvh(filename, start=None, end=None, order=None):
     # rotation order for individual joints (e.g. shoulders/forearms), so we
     # must convert each joint with its own order instead of a single global one.
     order_by_index = {}
+    # Per-joint CHANNELS count (3 = rot only, 6 = pos+rot). Needed for mixed
+    # layouts such as Sonic BVH where both Root and Hips carry positions.
+    channels_by_index = {}
+    channels = None
 
     # Parse the  file, line by line
     for line in f:
@@ -99,6 +103,7 @@ def read_bvh(filename, start=None, end=None, order=None):
         chanmatch = re.match(r"\s*CHANNELS\s+(\d+)", line)
         if chanmatch:
             channels = int(chanmatch.group(1))
+            channels_by_index[active] = channels
             channelis = 0 if channels == 3 else 3
             channelie = 3 if channels == 3 else 6
             parts = line.split()[2 + channelis:2 + channelie]
@@ -154,7 +159,27 @@ def read_bvh(filename, start=None, end=None, order=None):
                 ) from e
             N = len(parents)
             fi = i - start if start else i
-            if channels == 3:
+            # Prefer per-joint channel counts when available (handles mixed
+            # Root=6 / Hips=6 / rest=3 layouts used by Sonic-style BVH).
+            if channels_by_index and set(channels_by_index.values()) <= {3, 6}:
+                cursor = 0
+                for j in range(N):
+                    nchan = channels_by_index.get(j, 3)
+                    if nchan == 6:
+                        positions[fi, j] = data_block[cursor:cursor + 3]
+                        rotations[fi, j] = data_block[cursor + 3:cursor + 6]
+                        cursor += 6
+                    elif nchan == 3:
+                        rotations[fi, j] = data_block[cursor:cursor + 3]
+                        cursor += 3
+                    else:
+                        raise Exception("Too many channels! %i" % nchan)
+                if cursor != len(data_block):
+                    raise ValueError(
+                        f"BVH channel mismatch in {filename} frame {fi}: "
+                        f"consumed {cursor} values, row has {len(data_block)}"
+                    )
+            elif channels == 3:
                 positions[fi, 0:1] = data_block[0:3]
                 rotations[fi, :] = data_block[3:].reshape(N, 3)
             elif channels == 6:

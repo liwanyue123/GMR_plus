@@ -8,7 +8,14 @@ import time
 import sys
 import os
 from tqdm import tqdm
+from scipy.spatial.transform import Rotation as R
+
 from general_motion_retargeting.params import ROBOT_XML_DICT
+from general_motion_retargeting.robot_motion_viewer import (
+    draw_frame,
+    draw_robot_body_frames,
+    RGBA_TARGET,
+)
 
 
 def to_wxyz(quat_array, quat_format):
@@ -210,6 +217,64 @@ def main():
         default=0.05,
         help="实时微调 box 时每次移动的步长（米）",
     )
+    parser.add_argument(
+        "--bvh_file",
+        default=None,
+        help="可选：叠加播放对应人体 BVH 骨架（RGB 坐标轴），用于和机器人对比",
+    )
+    parser.add_argument(
+        "--format",
+        choices=[
+            "lafan1",
+            "nokov",
+            "sfu",
+            "noitom",
+            "mocap",
+            "mocap_hands",
+            "opt_mocap",
+            "sonic",
+        ],
+        default="mocap",
+        help="与 --bvh_file 配套的 BVH 格式（默认 mocap）",
+    )
+    parser.add_argument(
+        "--show_human_body_name",
+        action="store_true",
+        default=False,
+        help="在人体骨架关节旁显示名称（需配合 --bvh_file）",
+    )
+    parser.add_argument(
+        "--human_point_scale",
+        type=float,
+        default=0.12,
+        help="人体骨架坐标轴长度（米）",
+    )
+    parser.add_argument(
+        "--ik_targets_only",
+        action="store_true",
+        default=False,
+        help="只画 IK 用到的人体关键点（经 GMR 缩放/贴地后的目标），而不是全部 BVH 关节",
+    )
+    parser.add_argument(
+        "--show_robot_ik_frames",
+        action="store_true",
+        default=False,
+        help="同时画出与 IK 目标对应的机器人 body 坐标系（CMY）。"
+        "与 --ik_targets_only 一起用时默认也会画；此开关可在无 ik_targets_only 时强制开启",
+    )
+    parser.add_argument(
+        "--show_robot_body_name",
+        action="store_true",
+        default=False,
+        help="在机器人 IK body 旁显示名称",
+    )
+    parser.add_argument(
+        "--fly",
+        action="store_true",
+        default=False,
+        help="叠加 IK 目标时使用 fly 贴地（只在第一帧定地面，保留腾空）。"
+        "需与 retarget 时的 --fly 一致，否则画出的期望坐标系会和生成运动时不同",
+    )
     args = parser.parse_args()
 
     robot = args.robot
@@ -234,6 +299,55 @@ def main():
     except Exception as e:
         print(f"加载数据失败: {e}")
         return
+
+    # Optional human BVH overlay for side-by-side comparison with the robot.
+    human_frames = None
+    retargeter = None
+    ik_human_names = None
+    ik_robot_bodies = None
+    if args.bvh_file is not None:
+        from general_motion_retargeting import GeneralMotionRetargeting as GMR
+        from general_motion_retargeting.utils.lafan1 import load_bvh_file
+
+        human_frames, actual_human_height = load_bvh_file(
+            args.bvh_file, format=args.format
+        )
+        if len(human_frames) != len(qpos_seq):
+            print(
+                f"警告: BVH 帧数 ({len(human_frames)}) 与运动帧数 ({len(qpos_seq)}) 不一致，"
+                "将按较短一侧截断对齐"
+            )
+            n = min(len(human_frames), len(qpos_seq))
+            human_frames = human_frames[:n]
+            qpos_seq = qpos_seq[:n]
+        if args.ik_targets_only or args.show_robot_ik_frames:
+            from bvh_to_robot import format_to_loader_and_src
+
+            _load_fmt, gmr_src_human = format_to_loader_and_src(args.format)
+            retargeter = GMR(
+                src_human=gmr_src_human,
+                tgt_robot=robot,
+                actual_human_height=actual_human_height,
+            )
+            ik_human_names = set()
+            ik_robot_bodies = []
+            seen = set()
+            for table in (retargeter.ik_match_table1, retargeter.ik_match_table2):
+                for robot_body, entry in table.items():
+                    ik_human_names.add(entry[0])
+                    if robot_body not in seen:
+                        seen.add(robot_body)
+                        ik_robot_bodies.append(robot_body)
+            if args.ik_targets_only:
+                print(f"人体骨架: IK 目标点 {len(ik_human_names)} 个（已贴地/缩放，RGB）")
+            else:
+                print(f"人体骨架: 全部 BVH 关节（load_bvh_file / {args.format}）")
+            print(
+                f"机器人坐标系: IK body {len(ik_robot_bodies)} 个（CMY）"
+            )
+            print("图例: 期望目标=RGB(红绿蓝), 机器人body=CMY(青品红黄)")
+        else:
+            print(f"人体骨架: 全部 BVH 关节（load_bvh_file / {args.format}）")
     
     # 加载模型
     model = mujoco.MjModel.from_xml_path(scene_path)
@@ -370,6 +484,8 @@ def main():
     print("  R: 重置到第一帧")
     if box_bid != -1:
         print("  I/K: 箱子 ±x   L/J: 箱子 ±y   U/O: 箱子 ±z")
+    if human_frames is not None:
+        print("  人体骨架: RGB 坐标轴（红=X 绿=Y 蓝=Z）")
     print("\n状态: 按空格开始播放")
     
     # 创建可视化
@@ -401,6 +517,44 @@ def main():
             data.qpos[:] = qpos_seq[idx]
             # data.qpos[2] += 0.04
             mujoco.mj_forward(model, data)
+
+            # Overlay human targets (RGB) and matching robot body frames (CMY).
+            if human_frames is not None or ik_robot_bodies:
+                viewer.user_scn.ngeom = 0
+                if human_frames is not None:
+                    frame_human = human_frames[idx]
+                    if retargeter is not None and args.ik_targets_only:
+                        # Must match the grounding mode used when the motion was retargeted.
+                        retargeter.update_targets(
+                            frame_human,
+                            offset_to_ground=True,
+                            no_fly=not args.fly,
+                        )
+                        frame_human = {
+                            k: v
+                            for k, v in retargeter.scaled_human_data.items()
+                            if k in ik_human_names
+                        }
+                    for human_body_name, (pos, rot) in frame_human.items():
+                        draw_frame(
+                            np.asarray(pos, dtype=float),
+                            R.from_quat(rot, scalar_first=True).as_matrix(),
+                            viewer,
+                            args.human_point_scale,
+                            joint_name=(
+                                human_body_name if args.show_human_body_name else None
+                            ),
+                            rgba_list=RGBA_TARGET,
+                        )
+                if ik_robot_bodies:
+                    draw_robot_body_frames(
+                        model,
+                        data,
+                        viewer,
+                        ik_robot_bodies,
+                        size=args.human_point_scale,
+                        show_name=args.show_robot_body_name,
+                    )
             
             # 更新进度条
             if idx >= pbar.n:

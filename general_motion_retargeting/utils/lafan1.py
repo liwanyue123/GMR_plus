@@ -4,6 +4,7 @@ from scipy.spatial.transform import Rotation as R
 
 import general_motion_retargeting.utils.lafan_vendor.utils as utils
 from general_motion_retargeting.utils.lafan_vendor.extract import read_bvh
+from general_motion_retargeting.utils.sonic import alias_leg_bones
 
 # Temporal low-pass strength (in frames) for noisy mocap sources. 0 disables it.
 OPT_MOCAP_SMOOTH_SIGMA = 2.0
@@ -39,7 +40,15 @@ def load_bvh_file(bvh_file, format="lafan1"):
         "Spine": (position, orientation),
         ...
     }
+
+    For Sonic BVH use ``format="sonic"`` (delegates to ``utils.sonic``) or call
+    ``general_motion_retargeting.utils.sonic.load_bvh_file`` directly.
     """
+    if format == "sonic":
+        from general_motion_retargeting.utils.sonic import load_bvh_file as load_sonic
+
+        return load_sonic(bvh_file)
+
     data = read_bvh(bvh_file)
     global_data = utils.quat_fk(data.quats, data.pos, data.parents)
 
@@ -63,7 +72,7 @@ def load_bvh_file(bvh_file, format="lafan1"):
             orientation = utils.quat_mul(rotation_quat, global_data[0][frame, i])
             position = global_data[1][frame, i] @ rotation_matrix.T * position_scale
             result[bone] = [position, orientation]
-            
+
         if format == "lafan1":
             # Add modified foot pose
             result["LeftFootMod"] = [result["LeftFoot"][0], result["LeftToe"][1]]
@@ -77,18 +86,22 @@ def load_bvh_file(bvh_file, format="lafan1"):
         elif format == "noitom":
             result["LeftFootMod"] = [result["LeftFoot"][0], result["LeftFoot"][1]]
             result["RightFootMod"] = [result["RightFoot"][0], result["RightFoot"][1]]
+            alias_leg_bones(result)
         elif format == "mocap":
             # FBX-like foot handling: foot position + foot orientation.
             result["LeftFootMod"] = [result["LeftFoot"][0], result["LeftFoot"][1]]
             result["RightFootMod"] = [result["RightFoot"][0], result["RightFoot"][1]]
+            alias_leg_bones(result)
         elif format == "mocap_hands":
             # Same foot synthesis as mocap; use with IK config bvh_mocap_adam_pro_hands.json.
             result["LeftFootMod"] = [result["LeftFoot"][0], result["LeftFoot"][1]]
             result["RightFootMod"] = [result["RightFoot"][0], result["RightFoot"][1]]
+            alias_leg_bones(result)
         elif format == "opt_mocap":
             # Same BVH skeleton and foot handling as mocap (Hips / LeftFoot).
-            result["LeftFootMod"]  = [result["LeftFoot"][0],  result["LeftFoot"][1]]
+            result["LeftFootMod"] = [result["LeftFoot"][0], result["LeftFoot"][1]]
             result["RightFootMod"] = [result["RightFoot"][0], result["RightFoot"][1]]
+            alias_leg_bones(result)
         elif format == "smpl4d_bvh":
             # 4D-Human BVH already uses its own label space.
             # Use dedicated IK config bvh_smpl4d_bvh_* for name mapping.
@@ -99,7 +112,7 @@ def load_bvh_file(bvh_file, format="lafan1"):
                 result["RightFootMod"] = [result["R_Foot"][0], result["R_Foot"][1]]
         else:
             raise ValueError(f"Invalid format: {format}")
-            
+
         frames.append(result)
 
     # opt_mocap captures contain high-frequency rotational noise; smooth it so
@@ -107,10 +120,6 @@ def load_bvh_file(bvh_file, format="lafan1"):
     if format == "opt_mocap":
         frames = _smooth_frames(frames, OPT_MOCAP_SMOOTH_SIGMA)
 
-    # human_height = result["Head"][0][2] - min(result["LeftFootMod"][0][2], result["RightFootMod"][0][2])
-    # human_height = human_height + 0.2  # cm to m
-    human_height = 1.75  # cm to m
+    human_height = 1.75  # m
 
     return frames, human_height
-
-

@@ -38,7 +38,7 @@ def build_arg_parser():
         "--format",
         choices=[
             "lafan1", "nokov", "sfu", "noitom", "mocap", "mocap_hands",
-            "opt_mocap", "jpg_lafan1", "smpl4d_bvh",
+            "opt_mocap", "jpg_lafan1", "smpl4d_bvh", "sonic",
         ],
         default="lafan1",
     )

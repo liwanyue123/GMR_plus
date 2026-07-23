@@ -66,6 +66,9 @@ IK_CONFIG_DICT = {
         "adam_sp": IK_CONFIG_ROOT / "bvh_lafan1_adam_sp.json",
         "pnd_adam_lite": IK_CONFIG_ROOT / "bvh_lafan1_adam_lite.json",
     },
+    "bvh_sonic":{
+        "adam_sp": IK_CONFIG_ROOT / "bvh_sonic_adam_sp.json",
+    },
     "bvh_nokov":{
         "unitree_g1": IK_CONFIG_ROOT / "bvh_nokov_to_g1.json",
         "unitree_g1_27dof": IK_CONFIG_ROOT / "bvh_nokov_to_g1.json",

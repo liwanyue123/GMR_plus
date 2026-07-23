@@ -99,30 +99,43 @@ class GeneralMotionRetargeting:
         self.task_errors1 = {}
         self.task_errors2 = {}
 
+        # Optional IK joint-range overrides (e.g. keep shoulderRoll off the ±π singularity).
+        for jname, lim in ik_config.get("joint_limit_overrides", {}).items():
+            jid = mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_JOINT, jname)
+            if jid < 0:
+                raise ValueError(f"joint_limit_overrides: unknown joint '{jname}'")
+            self.model.jnt_range[jid] = np.asarray(lim, dtype=np.float64)
+            self.model.jnt_limited[jid] = 1
+
         self.ik_limits = [mink.ConfigurationLimit(self.model)]
         if use_velocity_limit:
-            VELOCITY_LIMITS = {k: 3 * np.pi for k in self.robot_motor_names.keys()}
-            self.ik_limits.append(mink.VelocityLimit(self.model, VELOCITY_LIMITS)) 
+            # Hinge velocity limits keyed by joint name (must match MJCF joint names).
+            VELOCITY_LIMITS = {}
+            for joint_name in self.robot_motor_names.keys():
+                if any(k in joint_name for k in ("shoulder", "elbow", "wrist")):
+                    VELOCITY_LIMITS[joint_name] = np.array([1.5 * np.pi])
+                else:
+                    VELOCITY_LIMITS[joint_name] = np.array([3.0 * np.pi])
+            self.ik_limits.append(mink.VelocityLimit(self.model, VELOCITY_LIMITS))
 
-        # if self.use_collision_limit:
-        #     collision_pairs = [
-        #         (["thighLeft_collision", "thighRight_collision", "shinLeft_collision", "shinRight_collision", "wristRollLeft_collision", "wristRollRight_collision"], ["floor"]),
-        #         (["wristRollLeft_collision"], ["thighLeft_collision"]),
-        #         (["wristRollRight_collision"], ["thighRight_collision"]),
-        #         (["wristRollLeft_collision"], ["wristRollRight_collision"]),
-        #     ]
-        #     self.collision_avoidance_limit = mink.CollisionAvoidanceLimit(
-        #         model=self.model,
-        #         geom_pairs=collision_pairs,  # type: ignore
-        #         minimum_distance_from_collisions=0.01,
-        #         # gain=0.3,
-        #         collision_detection_distance=0.3,
-        #     )
-        #     self.ik_limits.append(self.collision_avoidance_limit)
-        #     print(f"Collision avoidance limit初始化完成，共 {len(self.collision_avoidance_limit.geom_id_pairs)} 个geom对")
+        # Mild continuity prior on arm/leg hinges. Pair with arm_max_delta_deg to
+        # suppress shoulder-singularity flips (daqp often ignores VelocityLimit).
+        posture_cost = np.zeros(self.model.nv)
+        self._arm_qpos_adrs = []
+        for j in range(self.model.njnt):
+            jname = mj.mj_id2name(self.model, mj.mjtObj.mjOBJ_JOINT, j)
+            if jname is None or self.model.jnt_type[j] == mj.mjtJoint.mjJNT_FREE:
+                continue
+            dofadr = self.model.jnt_dofadr[j]
+            qadr = self.model.jnt_qposadr[j]
+            if any(k in jname for k in ("shoulder", "elbow", "wrist")):
+                posture_cost[dofadr] = 0.4
+                self._arm_qpos_adrs.append(qadr)
+            elif any(k in jname for k in ("hip", "knee", "ankle", "waist")):
+                posture_cost[dofadr] = 0.1
+        self.posture_task = mink.PostureTask(self.model, cost=posture_cost)
+        self._arm_max_delta_deg = float(ik_config.get("arm_max_delta_deg", 0.0) or 0.0)
 
-
-            
         self.setup_retarget_configuration()
         
         self.ground_offset = 0.0
@@ -131,6 +144,11 @@ class GeneralMotionRetargeting:
         self.last_human_data = None
         self.force_feet_same_height = force_feet_same_height
         self.force_feet_level = force_feet_level
+
+        if self.use_ik_match_table1:
+            self.tasks1.append(self.posture_task)
+        if self.use_ik_match_table2:
+            self.tasks2.append(self.posture_task)
 
     def enforce_feet_same_height(self, human_data):
         """Force left/right foot target z to be identical when both exist."""
@@ -189,6 +207,12 @@ class GeneralMotionRetargeting:
         
         for frame_name, entry in self.ik_match_table1.items():
             body_name, pos_weight, rot_weight, pos_offset, rot_offset = entry
+            # Always keep offsets so scale_table bodies (e.g. Head) can be
+            # transformed even when the IK task is disabled with 0/0 weights.
+            self.pos_offsets1[body_name] = np.array(pos_offset) - self.ground
+            self.rot_offsets1[body_name] = R.from_quat(
+                rot_offset, scalar_first=True
+            )
             if pos_weight != 0 or rot_weight != 0:
                 task = mink.FrameTask(
                     frame_name=frame_name,
@@ -198,15 +222,15 @@ class GeneralMotionRetargeting:
                     lm_damping=1,
                 )
                 self.human_body_to_task1[body_name] = task
-                self.pos_offsets1[body_name] = np.array(pos_offset) - self.ground
-                self.rot_offsets1[body_name] = R.from_quat(
-                    rot_offset, scalar_first=True
-                )
                 self.tasks1.append(task)
                 self.task_errors1[task] = []
         
         for frame_name, entry in self.ik_match_table2.items():
             body_name, pos_weight, rot_weight, pos_offset, rot_offset = entry
+            self.pos_offsets2[body_name] = np.array(pos_offset) - self.ground
+            self.rot_offsets2[body_name] = R.from_quat(
+                rot_offset, scalar_first=True
+            )
             if pos_weight != 0 or rot_weight != 0:
                 task = mink.FrameTask(
                     frame_name=frame_name,
@@ -216,10 +240,6 @@ class GeneralMotionRetargeting:
                     lm_damping=1,
                 )
                 self.human_body_to_task2[body_name] = task
-                self.pos_offsets2[body_name] = np.array(pos_offset) - self.ground
-                self.rot_offsets2[body_name] = R.from_quat(
-                    rot_offset, scalar_first=True
-                )
                 self.tasks2.append(task)
                 self.task_errors2[task] = []
 
@@ -295,14 +315,26 @@ class GeneralMotionRetargeting:
             ground_align_scope=ground_align_scope,
         )
 
+        q_prev = self.configuration.data.qpos.copy()
+        if hasattr(self, "posture_task"):
+            self.posture_task.set_target_from_configuration(self.configuration)
+
+        self._solve_ik_passes()
+
+        # Rate-limit arm hinge motion in joint space. IK targets are usually smooth,
+        # but near shoulder singularities the QP can flip branches by 50–90°/frame.
+        if self._arm_qpos_adrs and self._arm_max_delta_deg > 0:
+            q_new = self.configuration.data.qpos.copy()
+            q_lim = self._clamp_arm_delta(q_prev, q_new, self._arm_max_delta_deg)
+            self.configuration.data.qpos[:] = q_lim
+            self.configuration.update()
+
+        return self.configuration.data.qpos.copy(), self.configuration.data.qvel.copy()
+
+    def _solve_ik_passes(self):
         if self.use_ik_match_table1:
-            # Solve the IK problem
             curr_error = self.error1()
             dt = self.configuration.model.opt.timestep
-
-            # if self.use_collision_limit:
-            #     self._print_collision_constraints(dt)
-
             vel1 = mink.solve_ik(
                 self.configuration, self.tasks1, dt, self.solver, self.damping, self.ik_limits
             )
@@ -312,8 +344,6 @@ class GeneralMotionRetargeting:
             while curr_error - next_error > 0.001 and num_iter < self.max_iter:
                 curr_error = next_error
                 dt = self.configuration.model.opt.timestep
-                # if self.use_collision_limit:
-                #     self._print_collision_constraints(dt, num_iter)
                 vel1 = mink.solve_ik(
                     self.configuration, self.tasks1, dt, self.solver, self.damping, self.ik_limits
                 )
@@ -332,21 +362,24 @@ class GeneralMotionRetargeting:
             num_iter = 0
             while curr_error - next_error > 0.001 and num_iter < self.max_iter:
                 curr_error = next_error
-                # Solve the IK problem with the second task
                 dt = self.configuration.model.opt.timestep
                 vel2 = mink.solve_ik(
                     self.configuration, self.tasks2, dt, self.solver, self.damping, self.ik_limits
                 )
                 self.configuration.integrate_inplace(vel2, dt)
-                
                 next_error = self.error2()
                 num_iter += 1
-                
-            
-        # qpos 由 IK 积分得到；qvel 未按轨迹更新，通常为 0 或最后一轮 IK 速度，不能当作运动速度。
-        # 若需要沿轨迹的速度，调用方应用 qpos 序列做中心差分（见 qvel_from_qpos_central）。
-        return self.configuration.data.qpos.copy(), self.configuration.data.qvel.copy()
 
+    def _clamp_arm_delta(self, q_prev, q_new, max_deg):
+        """Scale arm joint delta so ||Δq_arm||_2 does not exceed max_deg."""
+        q = np.asarray(q_new, dtype=np.float64).copy()
+        adrs = self._arm_qpos_adrs
+        d = q[adrs] - np.asarray(q_prev, dtype=np.float64)[adrs]
+        n = float(np.linalg.norm(d))
+        max_rad = np.deg2rad(max_deg)
+        if n > max_rad and n > 0:
+            q[adrs] = np.asarray(q_prev)[adrs] + d * (max_rad / n)
+        return q
 
     def error1(self):
         return np.linalg.norm(
@@ -400,6 +433,8 @@ class GeneralMotionRetargeting:
         for body_name in human_data.keys():
             pos, quat = human_data[body_name]
             offset_human_data[body_name] = [pos, quat]
+            if body_name not in rot_offsets or body_name not in pos_offsets:
+                continue
             # apply rotation offset first
             updated_quat = (R.from_quat(quat, scalar_first=True) * rot_offsets[body_name]).as_quat(scalar_first=True)
             offset_human_data[body_name][1] = updated_quat

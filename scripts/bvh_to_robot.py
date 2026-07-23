@@ -58,6 +58,10 @@ def format_to_loader_and_src(fmt):
     gmr_src_human = f"bvh_{fmt}"
     if fmt in ("jpg_lafan1", "smpl4d_bvh"):
         gmr_src_human = "bvh_lafan1"
+    if fmt == "sonic":
+        # utils.sonic.load_bvh_file (via lafan1 dispatch) + bvh_sonic_* IK JSON.
+        bvh_load_format = "sonic"
+        gmr_src_human = "bvh_sonic"
     return bvh_load_format, gmr_src_human
 
 
@@ -83,7 +87,7 @@ def retarget_frames(retargeter, frames, no_fly, drop_first_frame=False, show_pro
     if show_progress:
         iterator = enumerate(tqdm(frames, desc="Retargeting"))
     for i, frame in iterator:
-        qpos, qvel = retargeter.retarget(frame, offset_to_ground=False, no_fly=no_fly)
+        qpos, qvel = retargeter.retarget(frame, offset_to_ground=True, no_fly=no_fly)
         if drop_first_frame and i == 0:
             continue
         qpos_list.append(qpos.copy())
@@ -108,6 +112,7 @@ def build_arg_parser():
             "opt_mocap",
             "jpg_lafan1",
             "smpl4d_bvh",
+            "sonic",
         ],
         default="lafan1",
     )
@@ -223,6 +228,18 @@ def build_arg_parser():
     parser.add_argument("--rate_limit", action="store_true", default=False)
     parser.add_argument("--record_video", action="store_true", default=False)
     parser.add_argument("--video_path", type=str, default="videos/example.mp4")
+    parser.add_argument(
+        "--show_human_body_name",
+        action="store_true",
+        default=False,
+        help="Label IK target frames with human bone names.",
+    )
+    parser.add_argument(
+        "--show_robot_body_name",
+        action="store_true",
+        default=False,
+        help="Label robot IK body frames with MuJoCo body names.",
+    )
 
     return parser
 
@@ -281,6 +298,20 @@ def main():
 
     no_fly = not args.fly
 
+    # IK robot bodies (MuJoCo) matching human targets for overlay comparison.
+    ik_robot_bodies = []
+    ik_human_names = set()
+    seen = set()
+    for table in (retargeter.ik_match_table1, retargeter.ik_match_table2):
+        for robot_body, entry in table.items():
+            ik_human_names.add(entry[0])
+            if robot_body not in seen:
+                seen.add(robot_body)
+                ik_robot_bodies.append(robot_body)
+    print(
+        f"Overlay: IK targets RGB + robot bodies CMY ({len(ik_robot_bodies)} links)"
+    )
+
     qpos_list = []
     qvel_list = []
 
@@ -308,7 +339,7 @@ def main():
         pbar.update(1)
 
         smplx_data = bvh_data_frames[i]
-        qpos, qvel = retargeter.retarget(smplx_data, offset_to_ground=True, no_fly=False)
+        qpos, qvel = retargeter.retarget(smplx_data, offset_to_ground=True, no_fly=no_fly)
 
         if args.drop_first_frame and i == 0:
             i = (i + 1) % len(bvh_data_frames) if args.loop else i + 1
@@ -318,7 +349,14 @@ def main():
             root_pos=qpos[:3],
             root_rot=qpos[3:7],
             dof_pos=qpos[7:],
-            human_motion_data=retargeter.scaled_human_data,
+            human_motion_data={
+                k: v
+                for k, v in retargeter.scaled_human_data.items()
+                if k in ik_human_names
+            },
+            show_human_body_name=args.show_human_body_name,
+            robot_ik_bodies=ik_robot_bodies,
+            show_robot_body_name=args.show_robot_body_name,
             rate_limit=args.rate_limit,
             follow_camera=False,
         )
