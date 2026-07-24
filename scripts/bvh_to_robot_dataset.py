@@ -65,6 +65,12 @@ def build_arg_parser():
     parser.add_argument("--drop_first_frame", action="store_true", default=False)
     parser.add_argument("--drop_first_n_frames", type=int, default=0)
     parser.add_argument(
+        "--warmup_n_frames",
+        type=int,
+        default=0,
+        help="Prepend N copies of frame0 for IK warm-start, then discard them.",
+    )
+    parser.add_argument(
         "--fly",
         action="store_true",
         default=False,
@@ -107,7 +113,9 @@ def retarget_one_file(bvh_file, args, out_ext):
 
     qpos_list, qvel_list = retarget_frames(
         retargeter, frames, no_fly=not args.fly,
-        drop_first_frame=args.drop_first_frame, show_progress=False,
+        drop_first_frame=args.drop_first_frame,
+        warmup_n_frames=getattr(args, "warmup_n_frames", 0),
+        show_progress=False,
     )
     return build_motion_data(
         retargeter,

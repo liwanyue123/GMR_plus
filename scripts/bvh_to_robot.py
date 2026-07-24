@@ -80,18 +80,52 @@ def filter_synthesized_keys(retargeter, frames, fmt):
     return [{k: v for k, v in frame.items() if k in needed_keys} for frame in frames]
 
 
-def retarget_frames(retargeter, frames, no_fly, drop_first_frame=False, show_progress=True):
-    """Headless retarget of a list of frames. Returns (qpos_list, qvel_list)."""
+def pad_warmup_frames(frames, warmup_n_frames):
+    """Prepend copies of the first frame so IK can settle before the real motion."""
+    n = max(0, int(warmup_n_frames))
+    if n <= 0 or not frames:
+        return list(frames)
+    return [frames[0]] * n + list(frames)
+
+
+def retarget_frames(
+    retargeter,
+    frames,
+    no_fly,
+    drop_first_frame=False,
+    warmup_n_frames=0,
+    show_progress=True,
+):
+    """Headless retarget of a list of frames. Returns (qpos_list, qvel_list).
+
+    ``warmup_n_frames`` repeats the first human frame at the front so the IK
+    warm-starts from a bad default pose; those padded frames are discarded.
+    ``drop_first_frame`` then drops one more frame from the returned list.
+    Use ``build_motion_data(..., drop_first_n_frames=N)`` for additional drops.
+    """
+    warmup_n = max(0, int(warmup_n_frames))
+    frames = pad_warmup_frames(frames, warmup_n)
     qpos_list, qvel_list = [], []
     iterator = enumerate(frames)
     if show_progress:
         iterator = enumerate(tqdm(frames, desc="Retargeting"))
     for i, frame in iterator:
         qpos, qvel = retargeter.retarget(frame, offset_to_ground=True, no_fly=no_fly)
-        if drop_first_frame and i == 0:
-            continue
         qpos_list.append(qpos.copy())
         qvel_list.append(qvel.copy())
+
+    if warmup_n > 0:
+        if warmup_n >= len(qpos_list):
+            raise ValueError(
+                f"Cannot drop warmup {warmup_n} frame(s): only {len(qpos_list)} retargeted."
+            )
+        qpos_list = qpos_list[warmup_n:]
+        qvel_list = qvel_list[warmup_n:]
+    if drop_first_frame:
+        if not qpos_list:
+            raise ValueError("Cannot drop first frame: empty trajectory after warmup.")
+        qpos_list = qpos_list[1:]
+        qvel_list = qvel_list[1:]
     return qpos_list, qvel_list
 
 
@@ -175,6 +209,15 @@ def build_arg_parser():
         type=int,
         default=0,
         help="Drop first N retargeted frames (applied before saving).",
+    )
+    parser.add_argument(
+        "--warmup_n_frames",
+        type=int,
+        default=0,
+        help=(
+            "Prepend N copies of the first BVH frame, retarget them to warm-start IK "
+            "(avoids frame-0 underground / bad pose), then discard those N frames."
+        ),
     )
 
     # ---- ground / height ----
@@ -287,6 +330,13 @@ def main():
 
     # For synthesized formats, keep only the IK keys the retargeter expects.
     bvh_data_frames = filter_synthesized_keys(retargeter, bvh_data_frames, args.format)
+
+    warmup_n = max(0, int(getattr(args, "warmup_n_frames", 0) or 0))
+    if warmup_n > 0:
+        bvh_data_frames = pad_warmup_frames(bvh_data_frames, warmup_n)
+        # Warmup frames are saved then stripped via drop_first_n_frames.
+        args.drop_first_n_frames = max(0, int(args.drop_first_n_frames)) + warmup_n
+        print(f"IK warmup: prepend {warmup_n} frame(s), then drop them on save.")
 
     robot_motion_viewer = RobotMotionViewer(
         robot_type=args.robot,

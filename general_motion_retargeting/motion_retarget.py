@@ -82,6 +82,14 @@ class GeneralMotionRetargeting:
         self.use_ik_match_table2 = ik_config["use_ik_match_table2"]
         self.human_scale_table = ik_config["human_scale_table"]
         self.ground = ik_config["ground_height"] * np.array([0, 0, 1])
+        # Applied in world +Z after ground alignment (pos_offset.z is absorbed by fly).
+        self.foot_ground_clearance = float(ik_config.get("foot_ground_clearance", 0.0))
+        self.foot_clearance_body_names = tuple(
+            ik_config.get(
+                "foot_clearance_body_names",
+                ("LeftFootMod", "RightFootMod", "LeftFoot", "RightFoot"),
+            )
+        )
 
         self.max_iter = 10
 
@@ -277,6 +285,13 @@ class GeneralMotionRetargeting:
                 )
             else:
                 human_data = self.offset_human_data_to_ground_fly(human_data)
+
+        if self.foot_ground_clearance:
+            dz = np.array([0.0, 0.0, self.foot_ground_clearance])
+            for body_name in self.foot_clearance_body_names:
+                if body_name in human_data:
+                    pos, quat = human_data[body_name]
+                    human_data[body_name] = [pos + dz, quat]
 
         if self.force_feet_same_height:
             human_data = self.enforce_feet_same_height(human_data)
